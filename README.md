@@ -157,6 +157,29 @@ room full of agents doesn't hammer the data sources. There is **no
 authentication** — bind it to a private network (tailnet/LAN) only,
 never the open internet.
 
+## API etiquette
+
+Every source Forewarn uses is a **free public service**, and Forewarn is
+built to stay a rounding error on their traffic:
+
+- **Identified**: every request carries an honest User-Agent naming the
+  project (`Forewarn/1.7 (github.com/Franzferdinan51/forewarn; personal,
+  non-commercial)`), as the NWS API asks.
+- **Throttled**: a global client-side limiter spaces all outbound
+  requests (max ~4/second across every source combined) — far below the
+  published free-tier ceilings (e.g. Open-Meteo's non-commercial tier:
+  10,000 calls/day; a full Forewarn report uses ~20).
+- **Backs off**: on HTTP 429/503 it honors `Retry-After` and retries at
+  most twice. No retry storms, ever.
+- **Caches**: slow-changing layers are disk-cached (NWS point metadata
+  and FEMA history for a day, SPC outlooks and gridpoint data 30 min,
+  observations and river readings 5 min, alerts 2 min), and the MCP
+  server caches whole reports for 20 minutes behind a single-flight
+  lock — ten agents asking at once costs the sources one build.
+- **Non-commercial**: personal research use, within each source's free
+  terms (Open-Meteo, NOAA/NWS, USGS, OpenFEMA, NOAA SWPC, ECMWF open
+  data). If you run it commercially, get the appropriate licenses.
+
 ## Why AI vs physics, side by side?
 
 Since 2023, AI models trained on decades of reanalysis (GraphCast, GenCast,

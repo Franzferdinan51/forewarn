@@ -41,7 +41,12 @@ from zoneinfo import ZoneInfo
 HERE = os.path.dirname(os.path.abspath(__file__))
 OPEN_METEO = "https://api.open-meteo.com/v1/forecast"
 SPC_BASE = "https://www.spc.noaa.gov/products/outlook"
-UA = {"User-Agent": "forewarn/1.0 (personal weather research)"}
+# API etiquette (see README "API etiquette"): every source here is a free
+# public service. Forewarn identifies itself honestly, throttles its
+# request rate, honors Retry-After, and caches — it is built to stay a
+# rounding error on their traffic, forever.
+UA = {"User-Agent": "Forewarn/1.7 (github.com/Franzferdinan51/forewarn; "
+                    "personal, non-commercial)"}
 
 # Risk thresholds (US units). A day is flagged when any model crosses one,
 # or when the models disagree with each other by more than the spread limit.
@@ -73,10 +78,76 @@ def load_config():
     return cfg
 
 
-def fetch_json(url, timeout=30):
-    req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.load(r)
+import threading
+import time as _time
+
+_REQ_LOCK = threading.Lock()
+_LAST_REQ = [0.0]
+MIN_GAP_S = 0.25  # global client-side throttle across all sources
+CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "forewarn")
+
+
+def _throttle():
+    with _REQ_LOCK:
+        wait = MIN_GAP_S - (_time.monotonic() - _LAST_REQ[0])
+        if wait > 0:
+            _time.sleep(wait)
+        _LAST_REQ[0] = _time.monotonic()
+
+
+def _cache_path(url):
+    import hashlib
+    return os.path.join(
+        CACHE_DIR, hashlib.sha256(url.encode()).hexdigest()[:24] + ".json")
+
+
+def fetch_json(url, timeout=30, cache_ttl=0):
+    """GET JSON politely: optional disk cache (seconds), a global rate
+    throttle, and retries that honor Retry-After on 429/503 (max 3 tries,
+    backoff capped at 30 s). Raises the last error if all tries fail."""
+    if cache_ttl:
+        try:
+            p = _cache_path(url)
+            if _time.time() - os.path.getmtime(p) < cache_ttl:
+                with open(p) as f:
+                    return json.load(f)
+        except (OSError, ValueError):
+            pass
+    data, last_err = None, None
+    for attempt in range(3):
+        _throttle()
+        req = urllib.request.Request(url, headers=UA)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                data = json.load(r)
+            break
+        except urllib.error.HTTPError as e:
+            last_err = e
+            if e.code not in (429, 503) or attempt == 2:
+                raise
+            retry_after = e.headers.get("Retry-After") if e.headers else None
+            try:
+                delay = float(retry_after)
+            except (TypeError, ValueError):
+                delay = 2.0 * (attempt + 1)
+            _time.sleep(min(delay, 30.0))
+        except Exception as e:
+            last_err = e
+            if attempt == 2:
+                raise
+            _time.sleep(1.0 * (attempt + 1))
+    if data is None:
+        raise last_err
+    if cache_ttl:
+        try:
+            os.makedirs(CACHE_DIR, exist_ok=True)
+            tmp = _cache_path(url) + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(data, f)
+            os.replace(tmp, _cache_path(url))
+        except OSError:
+            pass
+    return data
 
 
 def fetch_model(cfg, model, days):
@@ -122,7 +193,7 @@ def spc_risk_for_point(cfg, day):
     """SPC categorical convective outlook label for the point, or None."""
     url = f"{SPC_BASE}/day{day}otlk_cat.nolyr.geojson"
     try:
-        data = fetch_json(url, timeout=20)
+        data = fetch_json(url, timeout=20, cache_ttl=1800)
     except Exception:
         return None
     best = None
@@ -320,7 +391,7 @@ def fetch_air(cfg):
     url = ("https://air-quality-api.open-meteo.com/v1/air-quality"
            f"?latitude={cfg['lat']}&longitude={cfg['lon']}"
            "&current=us_aqi,pm2_5,pm10&domains=cams_global")
-    data = fetch_json(url, timeout=20)
+    data = fetch_json(url, timeout=20, cache_ttl=1800)
     cur = data.get("current") or {}
     return {"us_aqi": cur.get("us_aqi"), "pm2_5": cur.get("pm2_5"),
             "pm10": cur.get("pm10"), "time": cur.get("time")}
@@ -331,7 +402,7 @@ def fetch_space():
     storm watch: Kp >= 5 is a G1+ storm)."""
     data = fetch_json(
         "https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json",
-        timeout=20)
+        timeout=20, cache_ttl=900)
     if isinstance(data, list) and data:
         last = data[-1]
         return {"kp": last.get("Kp"), "time_tag": last.get("time_tag")}
@@ -447,7 +518,7 @@ def fetch_upstream():
     try:
         data = fetch_json(
             "https://api.weather.gov/alerts/active?status=actual"
-            "&message_type=alert&area=IL,IN,KY,OH", timeout=25)
+            "&message_type=alert&area=IL,IN,KY,OH", timeout=25, cache_ttl=120)
         for f in data.get("features", []):
             p = f.get("properties", {})
             ev = p.get("event", "")
@@ -460,9 +531,10 @@ def fetch_upstream():
         alerts = []
     reports = []
     try:
+        _throttle()
         req = urllib.request.Request(
             "https://www.spc.noaa.gov/climo/reports/today.csv",
-            headers={"User-Agent": UA})
+            headers=UA)
         text = urllib.request.urlopen(req, timeout=25).read().decode(
             "utf-8", "replace")
         # today.csv is three stacked CSVs (tornado / wind / hail), each
@@ -512,7 +584,8 @@ def fetch_nws(cfg):
     out = {"obs": None, "gust_by_date": {}, "pot40_by_date": {},
            "alerts": [], "county_fips": None, "state": None}
     base = "https://api.weather.gov"
-    pt = fetch_json(f"{base}/points/{cfg['lat']},{cfg['lon']}", timeout=20)
+    pt = fetch_json(f"{base}/points/{cfg['lat']},{cfg['lon']}", timeout=20,
+                    cache_ttl=86400)
     props = pt["properties"]
     county_url = props.get("county") or ""
     if "/county/" in county_url:
@@ -520,10 +593,11 @@ def fetch_nws(cfg):
         out["state"] = code[:2]
         out["county_fips"] = code[3:]
     try:
-        stations = fetch_json(props["observationStations"], timeout=20)
+        stations = fetch_json(props["observationStations"], timeout=20,
+                              cache_ttl=86400)
         sid = stations["features"][0]["properties"]["stationIdentifier"]
         obs = fetch_json(f"{base}/stations/{sid}/observations/latest",
-                         timeout=20)["properties"]
+                         timeout=20, cache_ttl=300)["properties"]
         def f_temp(c):
             return None if c is None else c * 9.0 / 5.0 + 32.0
         def mph(kmh):
@@ -541,7 +615,7 @@ def fetch_nws(cfg):
     try:
         grid = fetch_json(
             f"{base}/gridpoints/{props['gridId']}/{props['gridX']},{props['gridY']}",
-            timeout=25)["properties"]
+            timeout=25, cache_ttl=1800)["properties"]
         gusts = _series_by_date(grid.get("windGust", {}).get("values"), cfg["tz"])
         out["gust_by_date"] = {d: max(v) * 0.621371 for d, v in gusts.items()}
         pot = _series_by_date(
@@ -551,7 +625,8 @@ def fetch_nws(cfg):
         pass
     try:
         alerts = fetch_json(
-            f"{base}/alerts/active?point={cfg['lat']},{cfg['lon']}", timeout=20)
+            f"{base}/alerts/active?point={cfg['lat']},{cfg['lon']}", timeout=20,
+            cache_ttl=120)
         out["alerts"] = [f["properties"].get("event")
                           for f in alerts.get("features", [])]
     except Exception:
@@ -568,6 +643,7 @@ def fetch_usgs(cfg):
     url = ("https://waterservices.usgs.gov/nwis/site/?format=rdb"
            f"&bBox={bbox}&parameterCd=00065,00060&hasDataTypeCd=iv"
            "&siteStatus=active")
+    _throttle()
     req = urllib.request.Request(url, headers=UA)
     with urllib.request.urlopen(req, timeout=25) as r:
         txt = r.read().decode("utf-8", "replace")
@@ -589,7 +665,7 @@ def fetch_usgs(cfg):
     _, site, name = best
     iv_url = ("https://waterservices.usgs.gov/nwis/iv/?format=json"
               f"&sites={site}&parameterCd=00065,00060&period=PT12H")
-    data = fetch_json(iv_url, timeout=25)
+    data = fetch_json(iv_url, timeout=25, cache_ttl=300)
     vals, trend = {}, None
     for ts in data.get("value", {}).get("timeSeries", []):
         code = ts["variable"]["variableCode"][0]["value"]
@@ -621,7 +697,7 @@ def fetch_fema(state, county_fips):
               "$format": "json"}
     url = ("https://www.fema.gov/api/open/v2/DisasterDeclarationsSummaries?"
            + _up.urlencode(params))
-    data = fetch_json(url, timeout=25)
+    data = fetch_json(url, timeout=25, cache_ttl=86400)
     rows = [r for r in data.get("DisasterDeclarationsSummaries", [])
             if str(r.get("fipsCountyCode")) == str(int(county_fips))]
     if not rows:

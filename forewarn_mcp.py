@@ -31,7 +31,7 @@ import forewarn as fw  # noqa: E402
 
 CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "forewarn-mcp")
 CACHE_TTL = 20 * 60  # seconds
-SERVER = {"name": "forewarn", "version": "1.6.0"}
+SERVER = {"name": "forewarn", "version": "1.7.0"}
 
 TOOLS = [
     {
@@ -111,26 +111,42 @@ def log(*a):
     print(*a, file=sys.stderr, flush=True)
 
 
-def get_report(days):
-    """Disk-cached build_report, shared across server processes."""
-    os.makedirs(CACHE_DIR, exist_ok=True)
-    path = os.path.join(CACHE_DIR, f"report-{days}.json")
+def _read_cache(path):
     try:
         if time.time() - os.path.getmtime(path) < CACHE_TTL:
             with open(path) as f:
                 return json.load(f)
     except (OSError, ValueError):
         pass
-    cfg = fw.load_config()
-    report = fw.build_report(cfg, days)
-    try:
-        tmp = path + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(report, f)
-        os.replace(tmp, path)
-    except OSError:
-        pass
-    return report
+    return None
+
+
+def get_report(days):
+    """Disk-cached build_report, shared across server processes, with a
+    single-flight build lock: if ten agents ask at once, one builds and
+    the rest read the cache — the data sources see one report's worth of
+    requests, not ten."""
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    path = os.path.join(CACHE_DIR, f"report-{days}.json")
+    cached = _read_cache(path)
+    if cached is not None:
+        return cached
+    import fcntl
+    with open(os.path.join(CACHE_DIR, "build.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        cached = _read_cache(path)  # another process may have just built it
+        if cached is not None:
+            return cached
+        cfg = fw.load_config()
+        report = fw.build_report(cfg, days)
+        try:
+            tmp = path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(report, f)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+        return report
 
 
 def tool_outlook(args):

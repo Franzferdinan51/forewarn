@@ -104,6 +104,47 @@ a planned upgrade path — but note the NWS gridpoint layer already gives
 Forewarn an independent, official gust signal for every day in the
 horizon.
 
+## All-weather coverage
+
+Not just storms. Every day in the horizon is checked for: severe
+convection (SPC + CAPE), damaging wind, heavy rain, **snowfall (with
+ensemble probabilities), freezing-rain/ice inference, fog, fire weather
+(low humidity + wind), hard freezes, oppressive dewpoints, heat and
+cold** — plus air quality (US AQI, PM2.5) and space weather (NOAA Kp
+index) in the context lines.
+
+## MCP server — let your agents use it
+
+Forewarn ships with an MCP server so other AI agents can call it as
+tools: `forewarn_outlook`, `forewarn_day`, `forewarn_risk_days`,
+`forewarn_now`.
+
+**stdio** (local agents):
+
+```sh
+python3 forewarn_mcp.py
+```
+
+**HTTP** (host it on a server box; Streamable HTTP transport, stateless
+JSON form):
+
+```sh
+FOREWARN_MCP_BIND=100.x.x.x FOREWARN_MCP_PORT=8795 \
+    python3 forewarn_mcp_http.py
+# MCP endpoint: http://100.x.x.x:8795/mcp   health: /health
+```
+
+Register it in an MCP host config:
+
+```json
+{ "mcpServers": { "forewarn": { "url": "http://100.x.x.x:8795/mcp" } } }
+```
+
+Reports are cached on disk for 20 minutes, shared across processes, so a
+room full of agents doesn't hammer the data sources. There is **no
+authentication** — bind it to a private network (tailnet/LAN) only,
+never the open internet.
+
 ## Why AI vs physics, side by side?
 
 Since 2023, AI models trained on decades of reanalysis (GraphCast, GenCast,

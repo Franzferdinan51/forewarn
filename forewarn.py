@@ -81,7 +81,9 @@ def fetch_json(url, timeout=30):
 def fetch_model(cfg, model, days):
     """Hourly series for one model from Open-Meteo. Returns dict of lists."""
     vars_ = ("temperature_2m,precipitation,precipitation_probability,"
-             "wind_speed_10m,wind_gusts_10m,pressure_msl")
+             "wind_speed_10m,wind_gusts_10m,pressure_msl,"
+             "snowfall,dew_point_2m,relative_humidity_2m,visibility,"
+             "cloud_cover")
     if model.startswith("gfs"):
         vars_ += ",cape"
     url = (f"{OPEN_METEO}?latitude={cfg['lat']}&longitude={cfg['lon']}"
@@ -158,11 +160,11 @@ def _series_by_date(values, tz):
 
 
 ENSEMBLE_API = "https://ensemble-api.open-meteo.com/v1/ensemble"
-# model -> (members with gusts, members with precip)
+# model -> (gusts, precip, snowfall) availability per member feed
 ENSEMBLE_MODELS = {
-    "ecmwf_ifs025_ensemble": (True, True),    # 51 members, all fields
-    "ecmwf_aifs025_ensemble": (False, True),  # 51 members, precip only
-    "ncep_gefs025": (True, True),             # 30 members, all fields
+    "ecmwf_ifs025_ensemble": (True, True, True),    # 51 members, all fields
+    "ecmwf_aifs025_ensemble": (False, True, False),  # 51 members, precip only
+    "ncep_gefs025": (True, True, True),             # 30 members, all fields
 }
 
 
@@ -173,12 +175,14 @@ def fetch_ensembles(cfg, days):
     then a probability, not a single line: P(gust >= 40), P(gust >= 58),
     P(rain >= 0.5 in), P(rain >= 1 in) for each day in the horizon."""
     out = {}
-    for model, (has_gust, has_precip) in ENSEMBLE_MODELS.items():
+    for model, (has_gust, has_precip, has_snow) in ENSEMBLE_MODELS.items():
         vars_ = []
         if has_gust:
             vars_.append("wind_gusts_10m")
         if has_precip:
             vars_.append("precipitation")
+        if has_snow:
+            vars_.append("snowfall")
         url = (f"{ENSEMBLE_API}?latitude={cfg['lat']}&longitude={cfg['lon']}"
                f"&hourly={','.join(vars_)}&models={model}"
                f"&forecast_days={days}"
@@ -195,7 +199,8 @@ def fetch_ensembles(cfg, days):
         def member_keys(base):
             return [k for k in h if k == base or k.startswith(base + "_member")]
         per_day = {}
-        for base, kind in (("wind_gusts_10m", "gust"), ("precipitation", "precip")):
+        for base, kind in (("wind_gusts_10m", "gust"), ("precipitation", "precip"),
+                           ("snowfall", "snow")):
             if base not in vars_:
                 continue
             for key in member_keys(base):
@@ -208,18 +213,18 @@ def fetch_ensembles(cfg, days):
                     d = t[:10]
                     if kind == "gust":
                         daily[d] = max(daily.get(d, 0.0), v)
-                    else:
+                    else:  # precip and snow accumulate
                         daily[d] = daily.get(d, 0.0) + v
                 for d, v in daily.items():
                     per_day.setdefault(d, {}).setdefault(kind, []).append(v)
         for d, kinds in per_day.items():
             row = out.setdefault(d, {})
             if "gust" in kinds:
-                g = kinds["gust"]
-                row.setdefault("gust_members", []).extend(g)
+                row.setdefault("gust_members", []).extend(kinds["gust"])
             if "precip" in kinds:
-                p = kinds["precip"]
-                row.setdefault("precip_members", []).extend(p)
+                row.setdefault("precip_members", []).extend(kinds["precip"])
+            if "snow" in kinds:
+                row.setdefault("snow_members", []).extend(kinds["snow"])
     for d, row in out.items():
         g = row.pop("gust_members", [])
         p = row.pop("precip_members", [])
@@ -231,6 +236,11 @@ def fetch_ensembles(cfg, days):
             row["p_rain05"] = sum(1 for x in p if x >= 0.5) / len(p)
             row["p_rain1"] = sum(1 for x in p if x >= 1.0) / len(p)
             row["precip_members"] = len(p)
+        sn = row.pop("snow_members", [])
+        if sn:
+            row["p_snow2"] = sum(1 for x in sn if x >= 2.0) / len(sn)
+            row["p_snow6"] = sum(1 for x in sn if x >= 6.0) / len(sn)
+            row["snow_members"] = len(sn)
     return out
 
 
@@ -281,12 +291,50 @@ def risk_score(models, spc_label, ens, pfall):
         score += ens.get("p_rain1", 0) * 10
     if len(gusts) > 1 and max(gusts) - min(gusts) >= THRESH["gust_spread_mph"]:
         score += 5
+    snows = [r["snow"] for r in models.values()]
+    if snows and max(snows) >= 6.0:
+        score += 20
+    elif snows and max(snows) >= 2.0:
+        score += 10
+    if any(r["fzra_hours"] >= 2 for r in models.values()):
+        score += 12
+    if any(r["temp_min"] <= 15.0 for r in models.values()):
+        score += 6
+    if any(r["fog_hours"] >= 2 for r in models.values()):
+        score += 3
+    if ens:
+        score += ens.get("p_snow6", 0) * 15
+        score += ens.get("p_snow2", 0) * 8
     if pfall >= 8:
         score += 5
     score = min(100.0, score)
     label = ("high" if score >= 60 else "elevated" if score >= 35
              else "watch" if score >= 15 else "quiet")
     return round(score), label
+
+
+
+def fetch_air(cfg):
+    """CAMS air quality for the point: current US AQI and PM2.5."""
+    url = ("https://air-quality-api.open-meteo.com/v1/air-quality"
+           f"?latitude={cfg['lat']}&longitude={cfg['lon']}"
+           "&current=us_aqi,pm2_5,pm10&domains=cams_global")
+    data = fetch_json(url, timeout=20)
+    cur = data.get("current") or {}
+    return {"us_aqi": cur.get("us_aqi"), "pm2_5": cur.get("pm2_5"),
+            "pm10": cur.get("pm10"), "time": cur.get("time")}
+
+
+def fetch_space():
+    """NOAA SWPC planetary K-index — the space-weather line (geomagnetic
+    storm watch: Kp >= 5 is a G1+ storm)."""
+    data = fetch_json(
+        "https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json",
+        timeout=20)
+    if isinstance(data, list) and data:
+        last = data[-1]
+        return {"kp": last.get("Kp"), "time_tag": last.get("time_tag")}
+    return None
 
 
 def fetch_nws(cfg):
@@ -426,11 +474,20 @@ def daily_rollup(hours_by_model):
             d = t[:10]
             row = days.setdefault(d, {}).setdefault(model, {
                 "gust_max": None, "precip": 0.0, "cape_max": 0.0,
-                "temp_max": -999.0, "temp_min": 999.0, "hours": 0})
-            g = h.get("wind_gusts_10m", [None] * len(times))[i]
-            p = h.get("precipitation", [None] * len(times))[i]
-            c = h.get("cape", [None] * len(times))[i] if h.get("cape") else None
-            tp = h.get("temperature_2m", [None] * len(times))[i]
+                "temp_max": -999.0, "temp_min": 999.0, "hours": 0,
+                "snow": 0.0, "rh_min": None, "dew_max": None,
+                "vis_min_m": None, "fzra_hours": 0, "fog_hours": 0})
+            def _v(name):
+                s = h.get(name)
+                return s[i] if s and i < len(s) else None
+            g = _v("wind_gusts_10m")
+            p = _v("precipitation")
+            c = _v("cape")
+            tp = _v("temperature_2m")
+            sn = _v("snowfall")
+            rh = _v("relative_humidity_2m")
+            dw = _v("dew_point_2m")
+            vs = _v("visibility")
             if g is not None:
                 row["gust_max"] = g if row["gust_max"] is None else max(row["gust_max"], g)
             if p is not None:
@@ -440,6 +497,20 @@ def daily_rollup(hours_by_model):
             if tp is not None:
                 row["temp_max"] = max(row["temp_max"], tp)
                 row["temp_min"] = min(row["temp_min"], tp)
+            if sn is not None:
+                row["snow"] += sn
+            if rh is not None:
+                row["rh_min"] = rh if row["rh_min"] is None else min(row["rh_min"], rh)
+            if dw is not None:
+                row["dew_max"] = dw if row["dew_max"] is None else max(row["dew_max"], dw)
+            if vs is not None:
+                row["vis_min_m"] = vs if row["vis_min_m"] is None else min(row["vis_min_m"], vs)
+                if vs < 1000:
+                    row["fog_hours"] += 1
+            # freezing-rain inference: liquid precip, no snow, near freezing
+            if (p is not None and p >= 0.01 and (sn is None or sn <= 0.01)
+                    and tp is not None and 30.0 <= tp <= 34.0):
+                row["fzra_hours"] += 1
             row["hours"] += 1
     return days
 
@@ -478,48 +549,68 @@ def flag_day(date, models, spc_label):
         flags.append(f"instability: CAPE {gfs['cape_max']:.0f} J/kg with rain (gfs)")
     if spc_label in ("SLGT", "ENH", "MDT", "HIGH"):
         flags.append(f"SPC convective outlook: {spc_label}")
+    for m, r in models.items():
+        if r["snow"] >= 6.0:
+            flags.append(f"snow: {r['snow']:.1f} in on {m} (major)")
+        elif r["snow"] >= 2.0:
+            flags.append(f"snow: {r['snow']:.1f} in on {m}")
+        if r["fzra_hours"] >= 2:
+            flags.append(f"possible freezing rain / ice mix: {r['fzra_hours']} h "
+                         f"of liquid precip at 30-34F on {m}")
+        if r["fog_hours"] >= 2:
+            flags.append(f"fog: visibility under 0.6 mi for {r['fog_hours']} h on {m}")
+        if (r["rh_min"] is not None and r["rh_min"] <= 25
+                and (r["gust_max"] or 0) >= 25):
+            flags.append(f"fire weather: humidity to {r['rh_min']:.0f}% with "
+                         f"gusts {r['gust_max']:.0f} mph on {m}")
+        if r["temp_min"] <= 15.0:
+            flags.append(f"hard freeze: low {r['temp_min']:.0f}F on {m} "
+                         f"(pipes / duck pond)")
+        if r["dew_max"] is not None and r["dew_max"] >= 72:
+            flags.append(f"oppressive humidity: dewpoint to {r['dew_max']:.0f}F on {m}")
     return flags
 
 
-def main():
-    ap = argparse.ArgumentParser(description="Forewarn — AI-vs-physics house forecast")
-    ap.add_argument("--days", type=int, default=10)
-    ap.add_argument("--json", action="store_true")
-    ap.add_argument("--hours", action="store_true")
-    args = ap.parse_args()
-
-    cfg = load_config()
+def build_report(cfg, days=10):
+    """Build the full Forewarn report dict for a config + horizon.
+    Shared by the CLI and the MCP server. Raises RuntimeError when every
+    model fetch fails."""
     models_wanted = ["ecmwf_aifs025_single", "ecmwf_ifs025",
                      "gfs_seamless", "ncep_hrrr_conus"]
     hours_by_model, errors = {}, {}
     for m in models_wanted:
         try:
-            h = fetch_model(cfg, m, min(args.days, 3) if m == "ncep_hrrr_conus" else args.days)
+            h = fetch_model(cfg, m, min(days, 3) if m == "ncep_hrrr_conus" else days)
             if h.get("time"):
                 hours_by_model[m] = h
             else:
                 errors[m] = "empty response"
         except Exception as e:  # one model down must not sink the run
             errors[m] = str(e)[:120]
-
     if not hours_by_model:
-        print("forewarn: all model fetches failed", file=sys.stderr)
-        for m, e in errors.items():
-            print(f"  {m}: {e}", file=sys.stderr)
-        return 1
+        raise RuntimeError("all model fetches failed: "
+                           + "; ".join(f"{m}: {e}" for m, e in errors.items()))
 
     spc = {}
     for day in (1, 2, 3):
-        if day <= args.days:
+        if day <= days:
             spc[day] = spc_risk_for_point(cfg, day)
 
     # Public-source context layers. Each is independent: a failure in one
     # never sinks the run.
-    nws, usgs, fema = None, None, None
+    nws, usgs, fema, air, space = None, None, None, None, None
     try:
         nws = fetch_nws(cfg)
     except Exception:
         nws = None
+    try:
+        air = fetch_air(cfg)
+    except Exception:
+        air = None
+    try:
+        space = fetch_space()
+    except Exception:
+        space = None
     try:
         usgs = fetch_usgs(cfg)
     except Exception:
@@ -531,7 +622,7 @@ def main():
             fema = None
 
     try:
-        ensembles = fetch_ensembles(cfg, args.days)
+        ensembles = fetch_ensembles(cfg, days)
     except Exception:
         ensembles = {}
     pfalls = pressure_falls(hours_by_model, cfg["tz"])
@@ -548,6 +639,12 @@ def main():
         if ens.get("p_rain1", 0) >= 0.3:
             flags.append(f"ensemble: {ens['p_rain1']:.0%} of members drop "
                          f">= 1 in of rain")
+        if ens.get("p_snow6", 0) >= 0.2:
+            flags.append(f"ensemble: {ens['p_snow6']:.0%} of members drop "
+                         f">= 6 in of snow")
+        elif ens.get("p_snow2", 0) >= 0.3:
+            flags.append(f"ensemble: {ens['p_snow2']:.0%} of members drop "
+                         f">= 2 in of snow")
         pf = pfalls.get(date, 0.0)
         if pf >= 8:
             flags.append(f"pressure falling fast: {pf:.0f} hPa in 6 h "
@@ -558,24 +655,32 @@ def main():
                          "ensemble": ens, "pressure_fall_6h_hpa": round(pf, 1),
                          "risk_score": score, "risk_label": label})
 
-    result = {
+    return {
         "generated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "point": {"name": cfg["name"], "lat": cfg["lat"], "lon": cfg["lon"],
                   "tz": cfg["tz"]},
-        "context": {"nws": nws, "usgs": usgs, "fema": fema},
+        "context": {"nws": nws, "usgs": usgs, "fema": fema,
+                    "air": air, "space": space},
         "models_ok": sorted(hours_by_model),
         "models_failed": errors,
         "days": out_days,
     }
 
-    if args.json:
-        print(json.dumps(result, indent=2))
-        return 0
 
-    print(f"FOREWARN — {cfg['name']} ({cfg['lat']}, {cfg['lon']}) — next {args.days} days")
-    print(f"models: {', '.join(result['models_ok'])}"
-          + (f"  | failed: {', '.join(errors)}" if errors else ""))
-    print("alerts/warnings: NWS only — this is a forecast layer.")
+def format_report(result, days=10):
+    """The human-readable summary (what the CLI prints)."""
+    cfg_name = result["point"]["name"]
+    lat, lon = result["point"]["lat"], result["point"]["lon"]
+    nws = result["context"].get("nws")
+    usgs = result["context"].get("usgs")
+    fema = result["context"].get("fema")
+    errors = result.get("models_failed") or {}
+    out_days = result["days"]
+    lines = []
+    lines.append(f"FOREWARN — {cfg_name} ({lat}, {lon}) — next {days} days")
+    lines.append(f"models: {', '.join(result['models_ok'])}"
+                 + (f"  | failed: {', '.join(errors)}" if errors else ""))
+    lines.append("alerts/warnings: NWS only — this is a forecast layer.")
     if nws and nws.get("obs"):
         o = nws["obs"]
         bits = [f"ground truth {o['station']}"]
@@ -587,10 +692,10 @@ def main():
             bits.append(f"wind {o['wind_mph']:.0f} mph")
         if o.get("gust_mph") is not None:
             bits.append(f"gusting {o['gust_mph']:.0f}")
-        print("  " + " | ".join(bits))
+        lines.append("  " + " | ".join(bits))
     if nws and nws.get("alerts"):
-        print(f"  NWS alerts active for this point: "
-              f"{', '.join(nws['alerts'])}")
+        lines.append(f"  NWS alerts active for this point: "
+                     f"{', '.join(nws['alerts'])}")
     if usgs:
         bits = [f"river gauge {usgs['name']} (USGS {usgs['site']})"]
         if usgs.get("gage_ft") is not None:
@@ -599,18 +704,28 @@ def main():
             bits.append(f"flow {usgs['flow_cfs']} cfs")
         if usgs.get("trend"):
             bits.append(usgs["trend"])
-        print("  " + " | ".join(bits))
+        lines.append("  " + " | ".join(bits))
     if fema and fema.get("latest"):
         l = fema["latest"]
-        print(f"  FEMA history for this county: latest declaration "
-              f"{l['date']} — {l['type']} ({l['title']})")
-    print()
+        lines.append(f"  FEMA history for this county: latest declaration "
+                     f"{l['date']} — {l['type']} ({l['title']})")
+    air = result["context"].get("air")
+    if air and air.get("us_aqi") is not None:
+        lines.append(f"  air quality: US AQI {air['us_aqi']:.0f} "
+                     f"(PM2.5 {air.get('pm2_5')})")
+    space = result["context"].get("space")
+    if space and space.get("kp") is not None:
+        kp = float(space["kp"])
+        note = " — geomagnetic storm (G1+)" if kp >= 5 else ""
+        lines.append(f"  space weather: Kp {kp:.2f}{note}")
+    lines.append("")
     flagged = [d for d in out_days if d["flags"]]
     if flagged:
         peak = max(out_days, key=lambda d: d["risk_score"])
-        print(f"outlook: first flagged day {flagged[0]['date']} — "
-              f"peak risk {peak['date']} ({peak['risk_label']}, "
-              f"{peak['risk_score']}/100)\n")
+        lines.append(f"outlook: first flagged day {flagged[0]['date']} — "
+                     f"peak risk {peak['date']} ({peak['risk_label']}, "
+                     f"{peak['risk_score']}/100)")
+        lines.append("")
     any_flags = False
     for d in out_days:
         g = {m: r["gust_max"] for m, r in d["models"].items()
@@ -622,6 +737,9 @@ def main():
                 f"hi {hi:.0f}F lo {lo:.0f}F  "
                 f"gusts {min(g.values()):.0f}-{max(g.values()):.0f} mph  "
                 f"rain {min(pr.values()):.2f}-{max(pr.values()):.2f} in")
+        snows = [r["snow"] for r in d["models"].values()]
+        if snows and max(snows) >= 0.05:
+            line += f"  snow {min(snows):.1f}-{max(snows):.1f} in"
         ens = d.get("ensemble") or {}
         probs = []
         if "p_gust58" in ens:
@@ -630,6 +748,8 @@ def main():
             probs.append(f"P(gust40) {ens['p_gust40']:.0%}")
         if "p_rain1" in ens:
             probs.append(f"P(rain1in) {ens['p_rain1']:.0%}")
+        if "p_snow2" in ens:
+            probs.append(f"P(snow2in) {ens['p_snow2']:.0%}")
         if probs:
             line += "  | ens " + " ".join(probs)
         if d["spc"]:
@@ -639,15 +759,39 @@ def main():
             pot = (nws.get("pot40_by_date") or {}).get(d["date"])
             if pot is not None:
                 line += f" (40+ mph potential {pot:.0f}%)"
-        print(line)
+        lines.append(line)
         for f in d["flags"]:
             any_flags = True
-            print(f"    ! {f}")
+            lines.append(f"    ! {f}")
     if not any_flags:
-        print("\nno risk flags in the horizon — models agree it's quiet.")
+        lines.append("")
+        lines.append("no risk flags in the horizon — models agree it's quiet.")
     else:
-        print("\nforewarned is forearmed: flags above are days-ahead signals, "
-              "not warnings.")
+        lines.append("")
+        lines.append("forewarned is forearmed: flags above are days-ahead "
+                     "signals, not warnings.")
+    return "\n".join(lines)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Forewarn — AI-vs-physics house forecast")
+    ap.add_argument("--days", type=int, default=10)
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--hours", action="store_true")
+    args = ap.parse_args()
+
+    cfg = load_config()
+    try:
+        result = build_report(cfg, args.days)
+    except RuntimeError as e:
+        print(f"forewarn: {e}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+
+    print(format_report(result, args.days))
     if args.hours:
         print("\nhourly detail available in --json output (hourly series per model).")
     return 0

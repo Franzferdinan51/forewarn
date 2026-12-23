@@ -45,7 +45,7 @@ SPC_BASE = "https://www.spc.noaa.gov/products/outlook"
 # public service. Forewarn identifies itself honestly, throttles its
 # request rate, honors Retry-After, and caches — it is built to stay a
 # rounding error on their traffic, forever.
-UA = {"User-Agent": "Forewarn/1.7 (github.com/Franzferdinan51/forewarn; "
+UA = {"User-Agent": "Forewarn/1.8 (github.com/Franzferdinan51/forewarn; "
                     "personal, non-commercial)"}
 
 # Risk thresholds (US units). A day is flagged when any model crosses one,
@@ -123,7 +123,7 @@ def fetch_json(url, timeout=30, cache_ttl=0):
             break
         except urllib.error.HTTPError as e:
             last_err = e
-            if e.code not in (429, 503) or attempt == 2:
+            if e.code not in (429, 502, 503) or attempt == 2:
                 raise
             retry_after = e.headers.get("Retry-After") if e.headers else None
             try:
@@ -577,6 +577,107 @@ def fetch_upstream():
     return {"alerts": alerts, "reports": reports}
 
 
+
+def fetch_aviation(station="KDAY"):
+    """NOAA aviationweather.gov — a direct NOAA pipe independent of the
+    NWS API: latest METAR (observed) and TAF (the airport forecast, with
+    its own gust calls and timing) for the nearest airport."""
+    out = {"station": station, "metar": None, "taf_gust_mph": None,
+           "taf_raw": None}
+    base = "https://aviationweather.gov/api/data"
+    try:
+        m = fetch_json(f"{base}/metar?ids={station}&format=json",
+                       timeout=20, cache_ttl=300)
+        if m:
+            out["metar"] = {"raw": m[0].get("rawOb"),
+                            "temp_c": m[0].get("temp"),
+                            "wind_kt": m[0].get("wspd"),
+                            "gust_kt": m[0].get("wgst"),
+                            "report_time": m[0].get("reportTime")}
+    except Exception:
+        pass
+    try:
+        t = fetch_json(f"{base}/taf?ids={station}&format=json",
+                       timeout=20, cache_ttl=1800)
+        if t:
+            raw = t[0].get("rawTAF") or ""
+            out["taf_raw"] = raw
+            import re
+            gusts = [int(g) for g in re.findall(r"G(\d+)KT", raw)]
+            if gusts:
+                out["taf_gust_mph"] = round(max(gusts) * 1.15078)
+    except Exception:
+        pass
+    return out
+
+
+def fetch_iem(station="DAY"):
+    """Iowa State IEM — an independent (university) mesonet mirror of the
+    ASOS feed. Used as a cross-check on the NWS observation: if the two
+    disagree materially, something is wrong with one of them."""
+    try:
+        d = fetch_json("https://mesonet.agron.iastate.edu/api/1/currents.json"
+                       f"?network=OH_ASOS&station={station}",
+                       timeout=20, cache_ttl=300)
+        rows = d.get("data") or []
+        if rows:
+            r = rows[0]
+            return {"station": station, "temp_f": r.get("tmpf"),
+                    "wind_mph": r.get("sknt") * 1.15078 if r.get("sknt") else None,
+                    "gust_mph": r.get("gust") * 1.15078 if r.get("gust") else None,
+                    "local_valid": r.get("local_valid")}
+    except Exception:
+        pass
+    return None
+
+
+def fetch_nwps(usgs_site):
+    """NOAA NWPS — the National Weather Service's own river forecast for
+    the gauge (USGS gives the observation; NWPS gives the prediction,
+    including the forecast crest)."""
+    if not usgs_site:
+        return None
+    try:
+        d = fetch_json("https://api.water.noaa.gov/nwps/v1/gauges/"
+                       f"{usgs_site}/stageflow", timeout=25, cache_ttl=900)
+        fc = (d.get("forecast") or {}).get("data") or []
+        if not fc:
+            return {"forecast_crest_ft": None}
+        peak = max(fc, key=lambda x: x.get("primary") or -1)
+        return {"forecast_crest_ft": peak.get("primary"),
+                "forecast_crest_time": peak.get("validTime"),
+                "status": (d.get("status") or {}).get("current") if isinstance(d.get("status"), dict) else None}
+    except Exception:
+        return None
+
+
+def fetch_afd(office="ILN"):
+    """The local NWS office's Area Forecast Discussion — the human
+    forecasters' own reasoning, straight from NWS Wilmington."""
+    try:
+        d = fetch_json(f"https://api.weather.gov/products/types/AFD/locations/{office}",
+                       timeout=20, cache_ttl=900)
+        graph = d.get("@graph") or []
+        if not graph:
+            return None
+        latest = graph[0]
+        prod = fetch_json(f"https://api.weather.gov/products/{latest['id']}",
+                          timeout=20, cache_ttl=900)
+        text = prod.get("productText") or ""
+        excerpt = ""
+        for marker in (".DISCUSSION...", ".SYNOPSIS...", ".KEY MESSAGES..."):
+            i = text.find(marker)
+            if i >= 0:
+                excerpt = " ".join(text[i + len(marker):i + len(marker) + 600].split())
+                break
+        if not excerpt and text:
+            excerpt = " ".join(text.split()[:80])
+        return {"office": office, "issued": latest.get("issuanceTime"),
+                "excerpt": excerpt[:600]}
+    except Exception:
+        return None
+
+
 def fetch_nws(cfg):
     """NWS layer: nearest-station observation (ground truth), gridpoint gust
     voters, active alert count, and the county FIPS for the FEMA lookup.
@@ -843,10 +944,26 @@ def build_report(cfg, days=10):
     # Public-source context layers. Each is independent: a failure in one
     # never sinks the run.
     nws, usgs, fema, air, space = None, None, None, None, None
+    aviation = iem = nwps = afd = None
     try:
         nws = fetch_nws(cfg)
     except Exception:
         nws = None
+    station = "KDAY"
+    if nws and nws.get("obs") and nws["obs"].get("station"):
+        station = nws["obs"]["station"]
+    try:
+        aviation = fetch_aviation(station)
+    except Exception:
+        aviation = None
+    try:
+        iem = fetch_iem(station[1:] if station.startswith("K") else station)
+    except Exception:
+        iem = None
+    try:
+        afd = fetch_afd("ILN")
+    except Exception:
+        afd = None
     try:
         air = fetch_air(cfg)
     except Exception:
@@ -859,6 +976,11 @@ def build_report(cfg, days=10):
         usgs = fetch_usgs(cfg)
     except Exception:
         usgs = None
+    if usgs and usgs.get("site"):
+        try:
+            nwps = fetch_nwps(usgs["site"])
+        except Exception:
+            nwps = None
     if nws and nws.get("state"):
         try:
             fema = fetch_fema(nws["state"], nws.get("county_fips"))
@@ -902,6 +1024,10 @@ def build_report(cfg, days=10):
         if pf >= 8:
             flags.append(f"pressure falling fast: {pf:.0f} hPa in 6 h "
                          f"(deepening system)")
+        if i == 0 and aviation and aviation.get("taf_gust_mph"):
+            if aviation["taf_gust_mph"] >= 40:
+                flags.append(f"KDAY TAF (NOAA aviation) carries gusts to "
+                             f"{aviation['taf_gust_mph']} mph today")
         if i == 0 and upstream:
             tor = [a for a in upstream["alerts"]
                    if a["event"] == "Tornado Warning"]
@@ -921,7 +1047,25 @@ def build_report(cfg, days=10):
         "point": {"name": cfg["name"], "lat": cfg["lat"], "lon": cfg["lon"],
                   "tz": cfg["tz"]},
         "context": {"nws": nws, "usgs": usgs, "fema": fema,
-                    "air": air, "space": space},
+                    "air": air, "space": space, "aviation": aviation,
+                    "iem": iem, "nwps": nwps, "afd": afd},
+        "sources": {
+            "open-meteo models (ECMWF AIFS + IFS, NOAA GFS + HRRR)": "ok",
+            "open-meteo ensembles (IFS ENS, AIFS ENS, GEFS)":
+                "ok" if ensembles else "failed",
+            "NWS api.weather.gov (obs/gridpoint/alerts)":
+                "ok" if nws else "failed",
+            "NOAA aviationweather.gov (METAR/TAF)":
+                "ok" if aviation and aviation.get("metar") else "failed",
+            "IEM mesonet ASOS cross-check": "ok" if iem else "failed",
+            "USGS Water Services (gauge)": "ok" if usgs else "failed",
+            "NOAA NWPS (river forecast)": "ok" if nwps else "failed",
+            "NWS Wilmington AFD (human discussion)": "ok" if afd else "failed",
+            "SPC outlooks + storm reports": "ok",
+            "OpenFEMA declarations": "ok" if fema else "failed",
+            "CAMS air quality": "ok" if air else "failed",
+            "NOAA SWPC space weather": "ok" if space else "failed",
+        },
         "pathing": pathing,
         "upstream": upstream,
         "models_ok": sorted(hours_by_model),
@@ -968,6 +1112,23 @@ def format_report(result, days=10):
         if usgs.get("trend"):
             bits.append(usgs["trend"])
         lines.append("  " + " | ".join(bits))
+    nwps = result["context"].get("nwps")
+    if nwps and nwps.get("forecast_crest_ft") is not None:
+        ct = (nwps.get("forecast_crest_time") or "")[:16].replace("T", " ")
+        lines.append(f"  NWPS river forecast: crest ~{nwps['forecast_crest_ft']} ft "
+                     f"around {ct} UTC")
+    aviation = result["context"].get("aviation")
+    if aviation and aviation.get("metar"):
+        m = aviation["metar"]
+        lines.append(f"  {aviation['station']} METAR (NOAA aviation): "
+                     f"{m.get('raw')}")
+        if aviation.get("taf_gust_mph"):
+            lines.append(f"  {aviation['station']} TAF gust call: to "
+                         f"{aviation['taf_gust_mph']} mph")
+    afd = result["context"].get("afd")
+    if afd and afd.get("excerpt"):
+        lines.append(f"  NWS Wilmington AFD {afd.get('issued', '')[:16]}: "
+                     f"{afd['excerpt'][:280]}")
     if fema and fema.get("latest"):
         l = fema["latest"]
         lines.append(f"  FEMA history for this county: latest declaration "

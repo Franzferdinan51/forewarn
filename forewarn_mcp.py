@@ -31,7 +31,7 @@ import forewarn as fw  # noqa: E402
 
 CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "forewarn-mcp")
 CACHE_TTL = 20 * 60  # seconds
-SERVER = {"name": "forewarn", "version": "1.7.0"}
+SERVER = {"name": "forewarn", "version": "1.8.0"}
 
 TOOLS = [
     {
@@ -187,7 +187,7 @@ def tool_risk_days(args):
 
 def tool_now(args):
     cfg = fw.load_config()
-    nws = usgs = fema = None
+    nws = usgs = fema = aviation = iem = nwps = afd = None
     try:
         nws = fw.fetch_nws(cfg)
     except Exception:
@@ -201,7 +201,30 @@ def tool_now(args):
             fema = fw.fetch_fema(nws["state"], nws.get("county_fips"))
         except Exception:
             pass
-    return json.dumps({"nws": nws, "usgs": usgs, "fema": fema}, indent=2)
+    station = "KDAY"
+    if nws and nws.get("obs") and nws["obs"].get("station"):
+        station = nws["obs"]["station"]
+    for fn, kw in ((fw.fetch_aviation, {"station": station}),
+                   (fw.fetch_iem, {"station": station[1:] if station.startswith("K") else station}),
+                   (fw.fetch_afd, {})):
+        try:
+            r = fn(**kw)
+            if fn is fw.fetch_aviation:
+                aviation = r
+            elif fn is fw.fetch_iem:
+                iem = r
+            else:
+                afd = r
+        except Exception:
+            pass
+    if usgs and usgs.get("site"):
+        try:
+            nwps = fw.fetch_nwps(usgs["site"])
+        except Exception:
+            pass
+    return json.dumps({"nws": nws, "usgs": usgs, "fema": fema,
+                       "aviation": aviation, "iem": iem, "nwps": nwps,
+                       "afd": afd}, indent=2)
 
 
 def tool_pathing(args):

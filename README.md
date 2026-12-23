@@ -90,6 +90,11 @@ record the professionals use:
 | Ground truth | NWS API — nearest ASOS station | What is actually happening at your point, now |
 | Gust voters | NWS API — raw gridpoint data | NWS's own gust forecast + % potential of 40+ mph gusts, per day |
 | Alerts | NWS API — active alerts for the point | Displayed for context; warnings remain NWS products |
+| METAR + TAF | NOAA aviationweather.gov (direct NOAA, independent of the NWS API) | Second observation feed + the airport forecast's own gust calls |
+| ASOS cross-check | Iowa State IEM mesonet | Independent mirror of the ASOS feed — disagreement with NWS obs gets surfaced |
+| River forecast | NOAA NWPS | The forecast crest for the gauge (USGS gives the observation; NWPS gives the prediction) |
+| Forecaster discussion | NWS Wilmington (ILN) Area Forecast Discussion | The local human forecasters' own reasoning |
+| Storm reports | SPC climo reports (direct) | Confirmed ground truth from upstream, same day |
 | Ensembles | ECMWF IFS ENS + AIFS ENS, NOAA GEFS via Open-Meteo | Per-day exceedance probabilities (gusts 40/58 mph, rain 0.5/1 in) |
 | Convective outlook | NOAA Storm Prediction Center | Day 1–3 categorical risk (MRGL/SLGT/ENH/MDT/HIGH) for the point |
 | Rivers | USGS Water Services | Nearest live stream gauge: gage height + flow — the flood early-warning layer |

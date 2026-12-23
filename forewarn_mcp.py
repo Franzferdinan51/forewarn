@@ -31,7 +31,7 @@ import forewarn as fw  # noqa: E402
 
 CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "forewarn-mcp")
 CACHE_TTL = 20 * 60  # seconds
-SERVER = {"name": "forewarn", "version": "1.5.0"}
+SERVER = {"name": "forewarn", "version": "1.6.0"}
 
 TOOLS = [
     {
@@ -83,6 +83,18 @@ TOOLS = [
                          "default": 10},
             },
         },
+    },
+    {
+        "name": "forewarn_pathing",
+        "description": (
+            "Storm pathing: live NWS warnings in progress in the upstream "
+            "states (IL/IN/KY/OH), SPC storm reports so far today, model "
+            "rain-onset times for a ring of surrounding cities "
+            "(Evansville, Indianapolis, Louisville, Lexington, Cincinnati, "
+            "Fort Wayne, Columbus), and a rough motion estimate with the "
+            "lead time that buys home. Use when storms are approaching or "
+            "to judge whether upstream activity is tracking this way."),
+        "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "forewarn_now",
@@ -176,11 +188,43 @@ def tool_now(args):
     return json.dumps({"nws": nws, "usgs": usgs, "fema": fema}, indent=2)
 
 
+def tool_pathing(args):
+    report = get_report(3)
+    out = []
+    upstream = report.get("upstream") or {}
+    if upstream.get("alerts"):
+        out.append("live upstream warnings/watches (IL/IN/KY/OH):")
+        for a in upstream["alerts"][:10]:
+            out.append(f"  - {a['event']}: {a['area'][:80]}")
+    reps = upstream.get("reports") or []
+    if reps:
+        out.append(f"SPC storm reports today in-region: {len(reps)}")
+        for r in reps[-5:]:
+            out.append(f"  {r['time']} {r['type']} {r['magnitude']} "
+                       f"{r['location']}, {r['county']} {r['state']} — "
+                       f"{r['comments']}")
+    pathing = report.get("pathing") or {}
+    if pathing.get("points"):
+        out.append("storm pathing (GFS onsets, next 24 h):")
+        for p in pathing["points"]:
+            onset = p["onset"][11:16] if p["onset"] else "--:--"
+            pg = f"{p['peak_gust']:.0f} mph" if p["peak_gust"] else "n/a"
+            out.append(f"  - {p['name']:<18} {p['dist_mi']:>4} mi  "
+                       f"rain onset {onset}  peak gust {pg}")
+        mo = pathing.get("motion")
+        if mo:
+            out.append(f"motion estimate: from {mo['from']} toward "
+                       f"{mo['toward']} at ~{mo['speed_mph']} mph — home "
+                       f"gets ~{mo['lead_hours']} h lead")
+    return "\n".join(out) if out else "no pathing data available"
+
+
 HANDLERS = {
     "forewarn_outlook": tool_outlook,
     "forewarn_day": tool_day,
     "forewarn_risk_days": tool_risk_days,
     "forewarn_now": tool_now,
+    "forewarn_pathing": tool_pathing,
 }
 
 

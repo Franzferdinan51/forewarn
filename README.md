@@ -113,11 +113,23 @@ ensemble probabilities), freezing-rain/ice inference, fog, fire weather
 cold** — plus air quality (US AQI, PM2.5) and space weather (NOAA Kp
 index) in the context lines.
 
+## Storm pathing — surrounding cities + live upstream
+
+Weather arrives from somewhere. Forewarn watches a ring of surrounding
+cities (Evansville, Indianapolis, Louisville, Lexington, Cincinnati,
+Fort Wayne, Columbus): model rain-onset times per city give home a lead
+time and a rough motion estimate ("from Evansville toward NE at
+~56 mph — home gets ~4 h lead"). On top of the models, the **live
+upstream layer** pulls NWS warnings in progress across IL/IN/KY/OH and
+SPC's storm reports for today — if tornado warnings are firing upstream,
+today's risk entry says so by name. Exposed as the `forewarn_pathing`
+MCP tool and as a section in the outlook.
+
 ## MCP server — let your agents use it
 
 Forewarn ships with an MCP server so other AI agents can call it as
 tools: `forewarn_outlook`, `forewarn_day`, `forewarn_risk_days`,
-`forewarn_now`.
+`forewarn_now`, `forewarn_pathing`.
 
 **stdio** (local agents):
 

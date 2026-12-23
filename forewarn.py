@@ -36,6 +36,7 @@ import sys
 import urllib.request
 import urllib.error
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OPEN_METEO = "https://api.open-meteo.com/v1/forecast"
@@ -337,6 +338,173 @@ def fetch_space():
     return None
 
 
+
+# Surrounding cities used for storm pathing. Weather here mostly arrives
+# from the west and southwest, so the ring watches those approaches: when
+# the line lights up in Evansville / Indianapolis / Louisville first, its
+# onset times give a lead time and a rough motion for home.
+RING = [
+    ("Evansville IN", 38.0406, -87.5873),
+    ("Indianapolis IN", 39.7684, -86.1581),
+    ("Louisville KY", 38.2527, -85.7585),
+    ("Lexington KY", 38.0406, -84.5037),
+    ("Cincinnati OH", 39.1031, -84.5120),
+    ("Fort Wayne IN", 41.0793, -85.1394),
+    ("Columbus OH", 39.9612, -82.9988),
+]
+
+
+def _haversine_mi(lat1, lon1, lat2, lon2):
+    import math
+    r = 3958.8
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.asin(math.sqrt(a))
+
+
+def _bearing_deg(lat1, lon1, lat2, lon2):
+    import math
+    dl = math.radians(lon2 - lon1)
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    x = math.sin(dl) * math.cos(p2)
+    y = math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl)
+    return (math.degrees(math.atan2(x, y)) + 360) % 360
+
+
+_COMPASS = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+
+
+def fetch_pathing(cfg, hours_ahead=24):
+    """Model-derived storm pathing: one GFS call for home + the ring of
+    surrounding cities. Per point: precip onset hour, peak gust and when.
+    Onset differences give home a lead time and a rough storm motion."""
+    points = [("Home", cfg["lat"], cfg["lon"])] + RING
+    lats = ",".join(str(p[1]) for p in points)
+    lons = ",".join(str(p[2]) for p in points)
+    url = (f"{OPEN_METEO}?latitude={lats}&longitude={lons}"
+           "&hourly=precipitation,wind_gusts_10m&models=gfs_seamless"
+           f"&forecast_days=2&timezone={urllib.parse.quote(cfg['tz'])}"
+           "&wind_speed_unit=mph&precipitation_unit=inch")
+    data = fetch_json(url, timeout=30)
+    if isinstance(data, dict):
+        data = [data]
+    # Open-Meteo returns naive local wall times for a named timezone;
+    # compare in the same frame.
+    now = datetime.now(ZoneInfo(cfg["tz"])).replace(tzinfo=None)
+    out = []
+    for (name, plat, plon), resp in zip(points, data):
+        h = resp.get("hourly", {})
+        times = h.get("time", [])
+        precip = h.get("precipitation") or []
+        gusts = h.get("wind_gusts_10m") or []
+        onset = None
+        peak_gust, peak_gust_t = None, None
+        for i, t in enumerate(times):
+            try:
+                tt = datetime.fromisoformat(t)
+            except ValueError:
+                continue
+            delta_h = (tt - now).total_seconds() / 3600.0
+            if delta_h < -0.5 or delta_h > hours_ahead:
+                continue
+            if onset is None and i < len(precip) and precip[i] is not None \
+                    and precip[i] >= 0.05:
+                onset = t
+            if i < len(gusts) and gusts[i] is not None and \
+                    (peak_gust is None or gusts[i] > peak_gust):
+                peak_gust, peak_gust_t = gusts[i], t
+        out.append({"name": name, "lat": plat, "lon": plon,
+                    "dist_mi": round(_haversine_mi(cfg["lat"], cfg["lon"],
+                                                   plat, plon)),
+                    "onset": onset, "peak_gust": peak_gust,
+                    "peak_gust_time": peak_gust_t})
+    home = out[0] if out else None
+    motion = None
+    if home and home["onset"]:
+        # earliest upstream onset (any ring point that lights up first)
+        earlier = [p for p in out[1:] if p["onset"] and p["onset"] < home["onset"]]
+        if earlier:
+            first = min(earlier, key=lambda p: p["onset"])
+            dh = (datetime.fromisoformat(home["onset"])
+                  - datetime.fromisoformat(first["onset"])).total_seconds() / 3600.0
+            if dh > 0:
+                dist = _haversine_mi(first["lat"], first["lon"],
+                                     cfg["lat"], cfg["lon"])
+                brg = _bearing_deg(first["lat"], first["lon"],
+                                   cfg["lat"], cfg["lon"])
+                motion = {"from": first["name"], "lead_hours": round(dh, 1),
+                          "speed_mph": round(dist / dh),
+                          "toward": _COMPASS[round(brg / 45) % 8]}
+    return {"points": out, "motion": motion}
+
+
+def fetch_upstream():
+    """Live upstream truth: NWS warnings in progress in the states weather
+    travels through to get here, plus SPC storm reports so far today."""
+    alerts = []
+    try:
+        data = fetch_json(
+            "https://api.weather.gov/alerts/active?status=actual"
+            "&message_type=alert&area=IL,IN,KY,OH", timeout=25)
+        for f in data.get("features", []):
+            p = f.get("properties", {})
+            ev = p.get("event", "")
+            if ev in ("Tornado Warning", "Severe Thunderstorm Warning",
+                      "Flash Flood Warning", "Tornado Watch",
+                      "Severe Thunderstorm Watch"):
+                alerts.append({"event": ev, "area": p.get("areaDesc", ""),
+                               "expires": p.get("expires") or p.get("ends")})
+    except Exception:
+        alerts = []
+    reports = []
+    try:
+        req = urllib.request.Request(
+            "https://www.spc.noaa.gov/climo/reports/today.csv",
+            headers={"User-Agent": UA})
+        text = urllib.request.urlopen(req, timeout=25).read().decode(
+            "utf-8", "replace")
+        # today.csv is three stacked CSVs (tornado / wind / hail), each
+        # with its own header row naming the magnitude column.
+        import csv, io
+        section = None  # (type label, magnitude column)
+        for row in csv.reader(io.StringIO(text)):
+            if not row or len(row) < 8:
+                continue
+            if row[0] == "Time":
+                if row[1] == "F_Scale":
+                    section = ("Tornado", 1)
+                elif row[1] == "Speed":
+                    section = ("Wind", 1)
+                elif row[1] == "Size":
+                    section = ("Hail", 1)
+                continue
+            if section is None:
+                continue
+            st = (row[4] or "").strip()
+            if st not in ("IN", "KY", "IL", "OH"):
+                continue
+            try:
+                lat = float(row[5])
+                lon = float(row[6])
+            except ValueError:
+                continue
+            mag = row[section[1]]
+            if section[0] == "Wind" and mag not in ("", "UNK"):
+                mag = f"{mag} mph"
+            elif section[0] == "Hail" and mag not in ("", "UNK"):
+                mag = f"{mag} in"
+            reports.append({
+                "time": row[0], "type": section[0], "magnitude": mag,
+                "location": row[2], "county": row[3], "state": st,
+                "lat": lat, "lon": lon,
+                "comments": (row[7] or "")[:140]})
+    except Exception:
+        reports = []
+    return {"alerts": alerts, "reports": reports}
+
+
 def fetch_nws(cfg):
     """NWS layer: nearest-station observation (ground truth), gridpoint gust
     voters, active alert count, and the county FIPS for the FEMA lookup.
@@ -622,6 +790,15 @@ def build_report(cfg, days=10):
             fema = None
 
     try:
+        pathing = fetch_pathing(cfg)
+    except Exception:
+        pathing = None
+    try:
+        upstream = fetch_upstream()
+    except Exception:
+        upstream = None
+
+    try:
         ensembles = fetch_ensembles(cfg, days)
     except Exception:
         ensembles = {}
@@ -649,6 +826,14 @@ def build_report(cfg, days=10):
         if pf >= 8:
             flags.append(f"pressure falling fast: {pf:.0f} hPa in 6 h "
                          f"(deepening system)")
+        if i == 0 and upstream:
+            tor = [a for a in upstream["alerts"]
+                   if a["event"] == "Tornado Warning"]
+            if tor:
+                states = sorted({a["area"].split(",")[0][-2:] if a["area"] else ""
+                                 for a in tor})
+                flags.append(f"live upstream: {len(tor)} tornado warning(s) "
+                             f"in progress ({'; '.join(a['area'][:60] for a in tor[:2])})")
         score, label = risk_score(rollup[date], spc_label, ens, pf)
         out_days.append({"date": date, "models": rollup[date],
                          "spc": spc_label, "flags": flags,
@@ -661,6 +846,8 @@ def build_report(cfg, days=10):
                   "tz": cfg["tz"]},
         "context": {"nws": nws, "usgs": usgs, "fema": fema,
                     "air": air, "space": space},
+        "pathing": pathing,
+        "upstream": upstream,
         "models_ok": sorted(hours_by_model),
         "models_failed": errors,
         "days": out_days,
@@ -718,6 +905,32 @@ def format_report(result, days=10):
         kp = float(space["kp"])
         note = " — geomagnetic storm (G1+)" if kp >= 5 else ""
         lines.append(f"  space weather: Kp {kp:.2f}{note}")
+    upstream = result.get("upstream")
+    if upstream and (upstream.get("alerts") or upstream.get("reports")):
+        lines.append("  live upstream (IL/IN/KY/OH):")
+        for a in upstream["alerts"][:6]:
+            lines.append(f"    - {a['event']}: {a['area'][:70]}")
+        reps = upstream["reports"]
+        if reps:
+            tor = [r for r in reps if "TOR" in (r["type"] or "").upper()]
+            lines.append(f"    - SPC storm reports today in-region: "
+                         f"{len(reps)} ({len(tor)} tornado)")
+            for r in reps[-3:]:
+                lines.append(f"      {r['time']} {r['type']} {r['magnitude']} "
+                             f"{r['location']}, {r['county']} {r['state']}")
+    pathing = result.get("pathing")
+    if pathing and pathing.get("points"):
+        lines.append("  storm pathing (GFS onsets, next 24 h):")
+        for p in pathing["points"]:
+            onset = p["onset"][11:16] if p["onset"] else "--:--"
+            pg = f"{p['peak_gust']:.0f} mph" if p["peak_gust"] else "n/a"
+            lines.append(f"    - {p['name']:<18} {p['dist_mi']:>4} mi  "
+                         f"rain onset {onset}  peak gust {pg}")
+        mo = pathing.get("motion")
+        if mo:
+            lines.append(f"    motion estimate: from {mo['from']} toward "
+                         f"{mo['toward']} at ~{mo['speed_mph']} mph — home "
+                         f"gets ~{mo['lead_hours']} h lead")
     lines.append("")
     flagged = [d for d in out_days if d["flags"]]
     if flagged:

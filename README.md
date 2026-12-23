@@ -11,6 +11,22 @@ Most weather apps answer "what's it doing now?" Forewarn answers
 "what's coming, how much do the models agree about it, and when should I
 start paying attention?"
 
+## Predictive, not just current
+
+Forewarn is built to look ahead:
+
+- **Ensembles, not single lines.** 132 ensemble members (ECMWF IFS ENS 51,
+  ECMWF AIFS ENS 51, NOAA GEFS 30) turn every day into probabilities:
+  P(gusts ≥ 40 mph), P(gusts ≥ 58 mph), P(rain ≥ 0.5 in), P(rain ≥ 1 in).
+  A day where 40% of members cross a damaging threshold gets flagged days
+  before any single model commits to it.
+- **A risk score per day** (0–100, every point explainable from the listed
+  flags) ranks the whole 10-day horizon, with an outlook line naming the
+  first flagged day and the peak-risk day.
+- **Trends, not snapshots.** Maximum 6-hour pressure fall per day (a
+  deepening-system signal) and the river gauge's 12-hour trend — rising,
+  falling, or steady — show which way things are moving.
+
 ## What it does
 
 - Pulls **ECMWF AIFS** — the operational AI weather model — and **ECMWF
@@ -40,7 +56,7 @@ come, are never a surprise.
 
 ```sh
 cp config.example.json config.json   # set your lat/lon/tz (gitignored)
-python3 forewarn.py                  # 7-day summary with risk flags
+python3 forewarn.py                  # 10-day summary with risk flags
 python3 forewarn.py --days 3         # shorter horizon
 python3 forewarn.py --json           # machine-readable, for pipelines
 ```
@@ -74,6 +90,7 @@ record the professionals use:
 | Ground truth | NWS API — nearest ASOS station | What is actually happening at your point, now |
 | Gust voters | NWS API — raw gridpoint data | NWS's own gust forecast + % potential of 40+ mph gusts, per day |
 | Alerts | NWS API — active alerts for the point | Displayed for context; warnings remain NWS products |
+| Ensembles | ECMWF IFS ENS + AIFS ENS, NOAA GEFS via Open-Meteo | Per-day exceedance probabilities (gusts 40/58 mph, rain 0.5/1 in) |
 | Convective outlook | NOAA Storm Prediction Center | Day 1–3 categorical risk (MRGL/SLGT/ENH/MDT/HIGH) for the point |
 | Rivers | USGS Water Services | Nearest live stream gauge: gage height + flow — the flood early-warning layer |
 | History | OpenFEMA | Your county's disaster-declaration record: what has actually hurt this county before |

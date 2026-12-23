@@ -6,6 +6,12 @@ Pulls ECMWF's AIFS (the operational AI weather model) alongside NOAA's GFS
 and HRRR for one configured point, compares them hour by hour, and flags
 risk days *ahead* — the point is to be forewarned, not just informed.
 
+Predictive layers: 51- and 30-member ensembles (ECMWF IFS ENS, ECMWF AIFS
+ENS, NOAA GEFS) give per-day probabilities of crossing the thresholds that
+matter (gusts 40/58 mph, rain 0.5/1 in); a transparent 0-100 risk score
+ranks every day in the horizon; pressure-fall and river-gauge trends show
+which way things are moving, not just where they are.
+
 Alerts and warnings still come from the NWS. This is a forecast layer only:
 it never issues, replaces, or speaks for official warnings.
 
@@ -150,6 +156,139 @@ def _series_by_date(values, tz):
     return out
 
 
+
+ENSEMBLE_API = "https://ensemble-api.open-meteo.com/v1/ensemble"
+# model -> (members with gusts, members with precip)
+ENSEMBLE_MODELS = {
+    "ecmwf_ifs025_ensemble": (True, True),    # 51 members, all fields
+    "ecmwf_aifs025_ensemble": (False, True),  # 51 members, precip only
+    "ncep_gefs025": (True, True),             # 30 members, all fields
+}
+
+
+def fetch_ensembles(cfg, days):
+    """Per-day exceedance probabilities from the big ensembles.
+
+    For every member: daily gust max and daily rain total. The forecast is
+    then a probability, not a single line: P(gust >= 40), P(gust >= 58),
+    P(rain >= 0.5 in), P(rain >= 1 in) for each day in the horizon."""
+    out = {}
+    for model, (has_gust, has_precip) in ENSEMBLE_MODELS.items():
+        vars_ = []
+        if has_gust:
+            vars_.append("wind_gusts_10m")
+        if has_precip:
+            vars_.append("precipitation")
+        url = (f"{ENSEMBLE_API}?latitude={cfg['lat']}&longitude={cfg['lon']}"
+               f"&hourly={','.join(vars_)}&models={model}"
+               f"&forecast_days={days}"
+               f"&timezone={urllib.parse.quote(cfg['tz'])}"
+               f"&wind_speed_unit=mph&precipitation_unit=inch")
+        try:
+            data = fetch_json(url, timeout=40)
+        except Exception:
+            continue
+        h = data.get("hourly", {})
+        times = h.get("time", [])
+        if not times:
+            continue
+        def member_keys(base):
+            return [k for k in h if k == base or k.startswith(base + "_member")]
+        per_day = {}
+        for base, kind in (("wind_gusts_10m", "gust"), ("precipitation", "precip")):
+            if base not in vars_:
+                continue
+            for key in member_keys(base):
+                series = h[key]
+                daily = {}
+                for i, t in enumerate(times):
+                    v = series[i] if i < len(series) else None
+                    if v is None:
+                        continue
+                    d = t[:10]
+                    if kind == "gust":
+                        daily[d] = max(daily.get(d, 0.0), v)
+                    else:
+                        daily[d] = daily.get(d, 0.0) + v
+                for d, v in daily.items():
+                    per_day.setdefault(d, {}).setdefault(kind, []).append(v)
+        for d, kinds in per_day.items():
+            row = out.setdefault(d, {})
+            if "gust" in kinds:
+                g = kinds["gust"]
+                row.setdefault("gust_members", []).extend(g)
+            if "precip" in kinds:
+                p = kinds["precip"]
+                row.setdefault("precip_members", []).extend(p)
+    for d, row in out.items():
+        g = row.pop("gust_members", [])
+        p = row.pop("precip_members", [])
+        if g:
+            row["p_gust40"] = sum(1 for x in g if x >= 40) / len(g)
+            row["p_gust58"] = sum(1 for x in g if x >= 58) / len(g)
+            row["gust_members"] = len(g)
+        if p:
+            row["p_rain05"] = sum(1 for x in p if x >= 0.5) / len(p)
+            row["p_rain1"] = sum(1 for x in p if x >= 1.0) / len(p)
+            row["precip_members"] = len(p)
+    return out
+
+
+def pressure_falls(hours_by_model, tz):
+    """Max 6-hour pressure fall per local date (storm-deepening signal),
+    from the first model that carries pressure_msl."""
+    for model in ("ecmwf_ifs025", "ecmwf_aifs025_single", "gfs_seamless"):
+        h = hours_by_model.get(model) or {}
+        p = h.get("pressure_msl") or []
+        times = h.get("time", [])
+        if len(p) < 7:
+            continue
+        out = {}
+        for i in range(len(p) - 6):
+            if p[i] is None or p[i + 6] is None:
+                continue
+            fall = p[i] - p[i + 6]
+            d = times[i][:10]
+            out[d] = max(out.get(d, 0.0), fall)
+        if out:
+            return out
+    return {}
+
+
+def risk_score(models, spc_label, ens, pfall):
+    """Transparent 0-100 day risk score. Every point is explainable from
+    the flags; the score only ranks days against each other."""
+    score = 0.0
+    gusts = [r["gust_max"] for r in models.values() if r["gust_max"] is not None]
+    if gusts:
+        score += min(30.0, max(0.0, max(gusts) - 30.0))
+    precips = [r["precip"] for r in models.values()]
+    if precips:
+        score += min(15.0, max(precips) * 10.0)
+    gfs = models.get("gfs_seamless") or {}
+    cape = gfs.get("cape_max", 0)
+    if cape >= 2500:
+        score += 10
+    elif cape >= 1500:
+        score += 7
+    elif cape >= 800 and gfs.get("precip", 0) >= 0.25:
+        score += 4
+    score += {"MRGL": 3, "SLGT": 8, "ENH": 14, "MDT": 20, "HIGH": 25}.get(
+        spc_label or "", 0)
+    if ens:
+        score += ens.get("p_gust58", 0) * 25
+        score += ens.get("p_gust40", 0) * 10
+        score += ens.get("p_rain1", 0) * 10
+    if len(gusts) > 1 and max(gusts) - min(gusts) >= THRESH["gust_spread_mph"]:
+        score += 5
+    if pfall >= 8:
+        score += 5
+    score = min(100.0, score)
+    label = ("high" if score >= 60 else "elevated" if score >= 35
+             else "watch" if score >= 15 else "quiet")
+    return round(score), label
+
+
 def fetch_nws(cfg):
     """NWS layer: nearest-station observation (ground truth), gridpoint gust
     voters, active alert count, and the county FIPS for the FEMA lookup.
@@ -233,16 +372,24 @@ def fetch_usgs(cfg):
         return None
     _, site, name = best
     iv_url = ("https://waterservices.usgs.gov/nwis/iv/?format=json"
-              f"&sites={site}&parameterCd=00065,00060&period=PT2H")
+              f"&sites={site}&parameterCd=00065,00060&period=PT12H")
     data = fetch_json(iv_url, timeout=25)
-    vals = {}
+    vals, trend = {}, None
     for ts in data.get("value", {}).get("timeSeries", []):
         code = ts["variable"]["variableCode"][0]["value"]
         series = ts.get("values", [{}])[0].get("value", [])
         if series:
             vals[code] = series[-1]["value"]
+            if code == "00065" and len(series) > 1:
+                try:
+                    delta = float(series[-1]["value"]) - float(series[0]["value"])
+                    trend = ("rising" if delta > 0.05 else
+                             "falling" if delta < -0.05 else "steady")
+                    trend = f"{trend} ({delta:+.2f} ft / 12 h)"
+                except ValueError:
+                    trend = None
     return {"site": site, "name": name, "gage_ft": vals.get("00065"),
-            "flow_cfs": vals.get("00060")}
+            "flow_cfs": vals.get("00060"), "trend": trend}
 
 
 def fetch_fema(state, county_fips):
@@ -336,7 +483,7 @@ def flag_day(date, models, spc_label):
 
 def main():
     ap = argparse.ArgumentParser(description="Forewarn — AI-vs-physics house forecast")
-    ap.add_argument("--days", type=int, default=7)
+    ap.add_argument("--days", type=int, default=10)
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--hours", action="store_true")
     args = ap.parse_args()
@@ -383,13 +530,33 @@ def main():
         except Exception:
             fema = None
 
+    try:
+        ensembles = fetch_ensembles(cfg, args.days)
+    except Exception:
+        ensembles = {}
+    pfalls = pressure_falls(hours_by_model, cfg["tz"])
+
     rollup = daily_rollup(hours_by_model)
     out_days = []
     for i, date in enumerate(sorted(rollup)):
         spc_label = spc.get(i + 1) if i < 3 else None
         flags = flag_day(date, rollup[date], spc_label)
+        ens = ensembles.get(date, {})
+        if ens.get("p_gust58", 0) >= 0.2:
+            flags.append(f"ensemble: {ens['p_gust58']:.0%} of members gust "
+                         f">= 58 mph (damaging)")
+        if ens.get("p_rain1", 0) >= 0.3:
+            flags.append(f"ensemble: {ens['p_rain1']:.0%} of members drop "
+                         f">= 1 in of rain")
+        pf = pfalls.get(date, 0.0)
+        if pf >= 8:
+            flags.append(f"pressure falling fast: {pf:.0f} hPa in 6 h "
+                         f"(deepening system)")
+        score, label = risk_score(rollup[date], spc_label, ens, pf)
         out_days.append({"date": date, "models": rollup[date],
-                         "spc": spc_label, "flags": flags})
+                         "spc": spc_label, "flags": flags,
+                         "ensemble": ens, "pressure_fall_6h_hpa": round(pf, 1),
+                         "risk_score": score, "risk_label": label})
 
     result = {
         "generated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -430,12 +597,20 @@ def main():
             bits.append(f"gage {usgs['gage_ft']} ft")
         if usgs.get("flow_cfs") is not None:
             bits.append(f"flow {usgs['flow_cfs']} cfs")
+        if usgs.get("trend"):
+            bits.append(usgs["trend"])
         print("  " + " | ".join(bits))
     if fema and fema.get("latest"):
         l = fema["latest"]
         print(f"  FEMA history for this county: latest declaration "
               f"{l['date']} — {l['type']} ({l['title']})")
     print()
+    flagged = [d for d in out_days if d["flags"]]
+    if flagged:
+        peak = max(out_days, key=lambda d: d["risk_score"])
+        print(f"outlook: first flagged day {flagged[0]['date']} — "
+              f"peak risk {peak['date']} ({peak['risk_label']}, "
+              f"{peak['risk_score']}/100)\n")
     any_flags = False
     for d in out_days:
         g = {m: r["gust_max"] for m, r in d["models"].items()
@@ -443,9 +618,20 @@ def main():
         pr = {m: round(r["precip"], 2) for m, r in d["models"].items()}
         hi = max(r["temp_max"] for r in d["models"].values())
         lo = min(r["temp_min"] for r in d["models"].values())
-        line = (f"{d['date']}  hi {hi:.0f}F lo {lo:.0f}F  "
+        line = (f"{d['date']}  [{d['risk_label']} {d['risk_score']}]  "
+                f"hi {hi:.0f}F lo {lo:.0f}F  "
                 f"gusts {min(g.values()):.0f}-{max(g.values()):.0f} mph  "
                 f"rain {min(pr.values()):.2f}-{max(pr.values()):.2f} in")
+        ens = d.get("ensemble") or {}
+        probs = []
+        if "p_gust58" in ens:
+            probs.append(f"P(gust58) {ens['p_gust58']:.0%}")
+        if "p_gust40" in ens:
+            probs.append(f"P(gust40) {ens['p_gust40']:.0%}")
+        if "p_rain1" in ens:
+            probs.append(f"P(rain1in) {ens['p_rain1']:.0%}")
+        if probs:
+            line += "  | ens " + " ".join(probs)
         if d["spc"]:
             line += f"  SPC {d['spc']}"
         if nws and d["date"] in (nws.get("gust_by_date") or {}):

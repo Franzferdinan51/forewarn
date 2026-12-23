@@ -13,8 +13,13 @@ start paying attention?"
 
 ## What it does
 
-- Pulls **ECMWF AIFS** — the operational AI weather model — for your point.
-- Pulls **NOAA GFS** and **HRRR** (the physics models) for the same point.
+- Pulls **ECMWF AIFS** — the operational AI weather model — and **ECMWF
+  IFS** (its physics flagship) for your point.
+- Pulls **NOAA GFS** and **HRRR** (the US physics models) for the same point.
+- Layers in the public record around the models: **NWS** observations,
+  gridpoint gust data and active alerts, **SPC** convective outlooks,
+  **USGS** river gauges, and **FEMA** disaster-declaration history for
+  your county.
 - Rolls every model up per day: max gusts, total rain, CAPE (instability),
   temperature extremes.
 - Flags a day when any model crosses a risk threshold (damaging gusts,
@@ -57,13 +62,30 @@ alerts/warnings: NWS only — this is a forecast layer.
 ...
 ```
 
-## Known data limits
+## Data sources
 
-Open-Meteo's AIFS feed carries temperature, precipitation, mean wind and
-pressure — but no gusts and no CAPE. So gust and instability comparisons run
-on GFS/HRRR, while AIFS still votes on rain totals, temperatures and mean
-wind, and joins the rain-disagreement check. Direct ECMWF AIFS GRIB (which
-carries more fields) is a planned upgrade path.
+Forewarn is deliberately built only on public, keyless sources — the same
+record the professionals use:
+
+| Layer | Source | What it adds |
+| --- | --- | --- |
+| AI model | ECMWF AIFS via Open-Meteo | The operational AI forecast |
+| Physics models | ECMWF IFS, NOAA GFS, NOAA HRRR via Open-Meteo | Independent forecast voters |
+| Ground truth | NWS API — nearest ASOS station | What is actually happening at your point, now |
+| Gust voters | NWS API — raw gridpoint data | NWS's own gust forecast + % potential of 40+ mph gusts, per day |
+| Alerts | NWS API — active alerts for the point | Displayed for context; warnings remain NWS products |
+| Convective outlook | NOAA Storm Prediction Center | Day 1–3 categorical risk (MRGL/SLGT/ENH/MDT/HIGH) for the point |
+| Rivers | USGS Water Services | Nearest live stream gauge: gage height + flow — the flood early-warning layer |
+| History | OpenFEMA | Your county's disaster-declaration record: what has actually hurt this county before |
+
+One honest limit: Open-Meteo's AIFS feed carries temperature,
+precipitation, mean wind and pressure — but no gusts and no CAPE. So gust
+and instability comparisons run on GFS/HRRR/IFS, while AIFS still votes on
+rain totals, temperatures and mean wind, and joins the rain-disagreement
+check. Reading the raw public model files directly (ECMWF/NOMADS GRIB) is
+a planned upgrade path — but note the NWS gridpoint layer already gives
+Forewarn an independent, official gust signal for every day in the
+horizon.
 
 ## Why AI vs physics, side by side?
 

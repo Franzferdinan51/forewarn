@@ -130,6 +130,146 @@ def spc_risk_for_point(cfg, day):
     return best
 
 
+
+def _series_by_date(values, tz):
+    """Bucket an NWS gridpoint value series into {local-date: [values]}."""
+    from zoneinfo import ZoneInfo
+    zone = ZoneInfo(tz)
+    out = {}
+    for v in values or []:
+        vt = (v.get("validTime") or "").split("/")[0]
+        if not vt:
+            continue
+        try:
+            dt = datetime.fromisoformat(vt.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        d = dt.astimezone(zone).date().isoformat()
+        if v.get("value") is not None:
+            out.setdefault(d, []).append(v["value"])
+    return out
+
+
+def fetch_nws(cfg):
+    """NWS layer: nearest-station observation (ground truth), gridpoint gust
+    voters, active alert count, and the county FIPS for the FEMA lookup.
+    Display/context only — warnings remain the NWS's own products."""
+    out = {"obs": None, "gust_by_date": {}, "pot40_by_date": {},
+           "alerts": [], "county_fips": None, "state": None}
+    base = "https://api.weather.gov"
+    pt = fetch_json(f"{base}/points/{cfg['lat']},{cfg['lon']}", timeout=20)
+    props = pt["properties"]
+    county_url = props.get("county") or ""
+    if "/county/" in county_url:
+        code = county_url.rsplit("/", 1)[-1]  # e.g. OHC113
+        out["state"] = code[:2]
+        out["county_fips"] = code[3:]
+    try:
+        stations = fetch_json(props["observationStations"], timeout=20)
+        sid = stations["features"][0]["properties"]["stationIdentifier"]
+        obs = fetch_json(f"{base}/stations/{sid}/observations/latest",
+                         timeout=20)["properties"]
+        def f_temp(c):
+            return None if c is None else c * 9.0 / 5.0 + 32.0
+        def mph(kmh):
+            return None if kmh is None else kmh * 0.621371
+        out["obs"] = {
+            "station": sid,
+            "text": obs.get("textDescription"),
+            "temp_f": f_temp((obs.get("temperature") or {}).get("value")),
+            "wind_mph": mph((obs.get("windSpeed") or {}).get("value")),
+            "gust_mph": mph((obs.get("windGust") or {}).get("value")),
+            "time": obs.get("timestamp"),
+        }
+    except Exception:
+        pass
+    try:
+        grid = fetch_json(
+            f"{base}/gridpoints/{props['gridId']}/{props['gridX']},{props['gridY']}",
+            timeout=25)["properties"]
+        gusts = _series_by_date(grid.get("windGust", {}).get("values"), cfg["tz"])
+        out["gust_by_date"] = {d: max(v) * 0.621371 for d, v in gusts.items()}
+        pot = _series_by_date(
+            grid.get("potentialOf40mphWindGusts", {}).get("values"), cfg["tz"])
+        out["pot40_by_date"] = {d: max(v) for d, v in pot.items()}
+    except Exception:
+        pass
+    try:
+        alerts = fetch_json(
+            f"{base}/alerts/active?point={cfg['lat']},{cfg['lon']}", timeout=20)
+        out["alerts"] = [f["properties"].get("event")
+                          for f in alerts.get("features", [])]
+    except Exception:
+        pass
+    return out
+
+
+def fetch_usgs(cfg):
+    """Nearest active USGS stream gauge with live data (gage height and
+    discharge) — the local flood early-warning layer."""
+    import urllib.parse as _up
+    bbox = (f"{cfg['lon'] - 0.18:.2f},{cfg['lat'] - 0.12:.2f},"
+            f"{cfg['lon'] + 0.18:.2f},{cfg['lat'] + 0.12:.2f}")
+    url = ("https://waterservices.usgs.gov/nwis/site/?format=rdb"
+           f"&bBox={bbox}&parameterCd=00065,00060&hasDataTypeCd=iv"
+           "&siteStatus=active")
+    req = urllib.request.Request(url, headers=UA)
+    with urllib.request.urlopen(req, timeout=25) as r:
+        txt = r.read().decode("utf-8", "replace")
+    lines = [l for l in txt.splitlines() if l and not l.startswith("#")]
+    header = lines[0].split("\t")
+    idx = {n: i for i, n in enumerate(header)}
+    best = None
+    for line in lines[2:]:
+        f = line.split("\t")
+        try:
+            glat, glon = float(f[idx["dec_lat_va"]]), float(f[idx["dec_long_va"]])
+        except (ValueError, KeyError):
+            continue
+        dist = math.hypot(glat - cfg["lat"], glon - cfg["lon"])
+        if best is None or dist < best[0]:
+            best = (dist, f[idx["site_no"]], f[idx["station_nm"]])
+    if not best:
+        return None
+    _, site, name = best
+    iv_url = ("https://waterservices.usgs.gov/nwis/iv/?format=json"
+              f"&sites={site}&parameterCd=00065,00060&period=PT2H")
+    data = fetch_json(iv_url, timeout=25)
+    vals = {}
+    for ts in data.get("value", {}).get("timeSeries", []):
+        code = ts["variable"]["variableCode"][0]["value"]
+        series = ts.get("values", [{}])[0].get("value", [])
+        if series:
+            vals[code] = series[-1]["value"]
+    return {"site": site, "name": name, "gage_ft": vals.get("00065"),
+            "flow_cfs": vals.get("00060")}
+
+
+def fetch_fema(state, county_fips):
+    """OpenFEMA: most recent disaster declarations for the county — the
+    historical-risk context layer (what has actually hurt this county)."""
+    if not state or not county_fips:
+        return None
+    import urllib.parse as _up
+    params = {"$filter": f"state eq '{state}'",
+              "$orderby": "declarationDate desc", "$top": "300",
+              "$select": "disasterNumber,incidentType,declarationDate,"
+                         "declarationTitle,fipsCountyCode",
+              "$format": "json"}
+    url = ("https://www.fema.gov/api/open/v2/DisasterDeclarationsSummaries?"
+           + _up.urlencode(params))
+    data = fetch_json(url, timeout=25)
+    rows = [r for r in data.get("DisasterDeclarationsSummaries", [])
+            if str(r.get("fipsCountyCode")) == str(int(county_fips))]
+    if not rows:
+        return {"count_in_window": 0, "latest": None}
+    latest = rows[0]
+    return {"count_in_window": len(rows),
+            "latest": {"date": (latest.get("declarationDate") or "")[:10],
+                       "type": latest.get("incidentType"),
+                       "title": latest.get("declarationTitle")}}
+
+
 def daily_rollup(hours_by_model):
     """Group each model's hourly series into per-day summaries."""
     days = {}
@@ -202,7 +342,8 @@ def main():
     args = ap.parse_args()
 
     cfg = load_config()
-    models_wanted = ["ecmwf_aifs025_single", "gfs_seamless", "ncep_hrrr_conus"]
+    models_wanted = ["ecmwf_aifs025_single", "ecmwf_ifs025",
+                     "gfs_seamless", "ncep_hrrr_conus"]
     hours_by_model, errors = {}, {}
     for m in models_wanted:
         try:
@@ -225,6 +366,23 @@ def main():
         if day <= args.days:
             spc[day] = spc_risk_for_point(cfg, day)
 
+    # Public-source context layers. Each is independent: a failure in one
+    # never sinks the run.
+    nws, usgs, fema = None, None, None
+    try:
+        nws = fetch_nws(cfg)
+    except Exception:
+        nws = None
+    try:
+        usgs = fetch_usgs(cfg)
+    except Exception:
+        usgs = None
+    if nws and nws.get("state"):
+        try:
+            fema = fetch_fema(nws["state"], nws.get("county_fips"))
+        except Exception:
+            fema = None
+
     rollup = daily_rollup(hours_by_model)
     out_days = []
     for i, date in enumerate(sorted(rollup)):
@@ -237,6 +395,7 @@ def main():
         "generated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "point": {"name": cfg["name"], "lat": cfg["lat"], "lon": cfg["lon"],
                   "tz": cfg["tz"]},
+        "context": {"nws": nws, "usgs": usgs, "fema": fema},
         "models_ok": sorted(hours_by_model),
         "models_failed": errors,
         "days": out_days,
@@ -249,7 +408,34 @@ def main():
     print(f"FOREWARN — {cfg['name']} ({cfg['lat']}, {cfg['lon']}) — next {args.days} days")
     print(f"models: {', '.join(result['models_ok'])}"
           + (f"  | failed: {', '.join(errors)}" if errors else ""))
-    print("alerts/warnings: NWS only — this is a forecast layer.\n")
+    print("alerts/warnings: NWS only — this is a forecast layer.")
+    if nws and nws.get("obs"):
+        o = nws["obs"]
+        bits = [f"ground truth {o['station']}"]
+        if o.get("text"):
+            bits.append(o["text"])
+        if o.get("temp_f") is not None:
+            bits.append(f"{o['temp_f']:.0f}F")
+        if o.get("wind_mph") is not None:
+            bits.append(f"wind {o['wind_mph']:.0f} mph")
+        if o.get("gust_mph") is not None:
+            bits.append(f"gusting {o['gust_mph']:.0f}")
+        print("  " + " | ".join(bits))
+    if nws and nws.get("alerts"):
+        print(f"  NWS alerts active for this point: "
+              f"{', '.join(nws['alerts'])}")
+    if usgs:
+        bits = [f"river gauge {usgs['name']} (USGS {usgs['site']})"]
+        if usgs.get("gage_ft") is not None:
+            bits.append(f"gage {usgs['gage_ft']} ft")
+        if usgs.get("flow_cfs") is not None:
+            bits.append(f"flow {usgs['flow_cfs']} cfs")
+        print("  " + " | ".join(bits))
+    if fema and fema.get("latest"):
+        l = fema["latest"]
+        print(f"  FEMA history for this county: latest declaration "
+              f"{l['date']} — {l['type']} ({l['title']})")
+    print()
     any_flags = False
     for d in out_days:
         g = {m: r["gust_max"] for m, r in d["models"].items()
@@ -262,6 +448,11 @@ def main():
                 f"rain {min(pr.values()):.2f}-{max(pr.values()):.2f} in")
         if d["spc"]:
             line += f"  SPC {d['spc']}"
+        if nws and d["date"] in (nws.get("gust_by_date") or {}):
+            line += f"  | NWS gusts to {nws['gust_by_date'][d['date']]:.0f} mph"
+            pot = (nws.get("pot40_by_date") or {}).get(d["date"])
+            if pot is not None:
+                line += f" (40+ mph potential {pot:.0f}%)"
         print(line)
         for f in d["flags"]:
             any_flags = True

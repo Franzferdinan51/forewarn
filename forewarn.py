@@ -45,7 +45,7 @@ SPC_BASE = "https://www.spc.noaa.gov/products/outlook"
 # public service. Forewarn identifies itself honestly, throttles its
 # request rate, honors Retry-After, and caches — it is built to stay a
 # rounding error on their traffic, forever.
-UA = {"User-Agent": "Forewarn/1.8 (github.com/Franzferdinan51/forewarn; "
+UA = {"User-Agent": "Forewarn/1.9 (github.com/Franzferdinan51/forewarn; "
                     "personal, non-commercial)"}
 
 # Risk thresholds (US units). A day is flagged when any model crosses one,
@@ -916,6 +916,122 @@ def flag_day(date, models, spc_label):
     return flags
 
 
+
+# ---------------------------------------------------------------------------
+# Visual snaps — radar / satellite / official forecast graphics, saved to
+# disk so vision-capable agents can actually look at the weather.
+# ---------------------------------------------------------------------------
+
+SNAPS_DIR = os.environ.get(
+    "FOREWARN_SNAPS_DIR",
+    os.path.join(os.path.expanduser("~"), ".cache", "forewarn", "snaps"))
+
+SNAP_KINDS = {
+    "kiln_radar": {
+        "label": "NEXRAD KILN (Wilmington OH) base reflectivity — the radar "
+                 "that covers home",
+        "url": "https://radar.weather.gov/ridge/standard/KILN_0.gif",
+        "ext": "gif"},
+    "regional_radar": {
+        "label": "NWS Central Great Lakes radar composite",
+        "url": "https://radar.weather.gov/ridge/standard/CENTGRLAKES_0.gif",
+        "ext": "gif"},
+    "conus_radar": {
+        "label": "NWS national radar composite (CONUS)",
+        "url": "https://radar.weather.gov/ridge/standard/CONUS-LARGE_0.gif",
+        "ext": "gif"},
+    "goes_geocolor": {
+        "label": "GOES-19 GeoColor satellite, eastern US sector",
+        "url": None,  # resolved from the NESDIS CDN listing
+        "ext": "jpg"},
+    "spc_day1_outlook": {
+        "label": "SPC Day 1 convective outlook map",
+        "url": "https://www.spc.noaa.gov/products/outlook/day1otlk.png",
+        "ext": "png"},
+    "wpc_qpf": {
+        "label": "WPC Day 1-2 precipitation forecast (QPF) map",
+        "url": "https://www.wpc.ncep.noaa.gov/qpf/fill_94qwbg.gif",
+        "ext": "gif"},
+    "wpc_forecast_map": {
+        "label": "WPC national Day 1 forecast map (fronts + pressure)",
+        "url": "https://www.wpc.ncep.noaa.gov/noaa/noaad1.gif",
+        "ext": "gif"},
+}
+
+_MAGIC = (b"GIF8", b"\xff\xd8\xff", b"\x89PNG")
+
+
+def _goes_latest_url():
+    base = "https://cdn.star.nesdis.noaa.gov/GOES19/ABI/SECTOR/eus/GEOCOLOR/"
+    try:  # NESDIS keeps a fixed latest.jpg alias on some sectors
+        _throttle()
+        req = urllib.request.Request(base + "latest.jpg", headers=UA)
+        with urllib.request.urlopen(req, timeout=10) as r:
+            if r.read(3) == b"\xff\xd8\xff":
+                return base + "latest.jpg"
+    except Exception:
+        pass
+    req = urllib.request.Request(base, headers=UA)
+    _throttle()
+    with urllib.request.urlopen(req, timeout=25) as r:
+        html = r.read().decode("utf-8", "replace")
+    import re
+    names = re.findall(r"(\d{11}_GOES19-ABI-eus-GEOCOLOR-1000x1000\.jpg)", html)
+    if not names:
+        raise RuntimeError("no GOES frames in CDN listing")
+    return base + max(names)
+
+
+def fetch_snaps(kinds=None, max_age_s=600):
+    """Download (or reuse fresh copies of) the visual snaps. Returns a
+    manifest: kind -> {label, path, url, fetched_at, bytes}. Failures are
+    recorded per-kind, never fatal."""
+    os.makedirs(SNAPS_DIR, exist_ok=True)
+    manifest_path = os.path.join(SNAPS_DIR, "manifest.json")
+    manifest = {}
+    try:
+        with open(manifest_path) as f:
+            manifest = json.load(f)
+    except (OSError, ValueError):
+        manifest = {}
+    wanted = kinds or list(SNAP_KINDS)
+    for kind in wanted:
+        spec = SNAP_KINDS.get(kind)
+        if not spec:
+            continue
+        cur = manifest.get(kind)
+        if cur and cur.get("path") and os.path.exists(cur["path"]):
+            age = _time.time() - os.path.getmtime(cur["path"])
+            if age < max_age_s:
+                cur["age_s"] = int(age)
+                continue
+        try:
+            url = spec["url"] or _goes_latest_url()
+            _throttle()
+            req = urllib.request.Request(url, headers=UA)
+            with urllib.request.urlopen(req, timeout=30) as r:
+                data = r.read()
+            if len(data) < 8192 or not data.startswith(_MAGIC):
+                raise RuntimeError(f"bad image payload ({len(data)} B)")
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M")
+            path = os.path.join(SNAPS_DIR, f"{kind}-{stamp}.{spec['ext']}")
+            with open(path, "wb") as f:
+                f.write(data)
+            manifest[kind] = {"label": spec["label"], "path": path,
+                              "url": url, "bytes": len(data),
+                              "fetched_at": datetime.now(
+                                  timezone.utc).isoformat(timespec="seconds"),
+                              "age_s": 0}
+        except Exception as e:
+            manifest[kind] = {"label": spec["label"], "error": str(e)[:120]}
+    try:
+        with open(manifest_path, "w") as f:
+            json.dump(manifest, f, indent=2)
+    except OSError:
+        pass
+    return {k: manifest[k] for k in wanted if k in manifest}
+
+
 def build_report(cfg, days=10):
     """Build the full Forewarn report dict for a config + horizon.
     Shared by the CLI and the MCP server. Raises RuntimeError when every
@@ -1228,7 +1344,20 @@ def main():
     ap.add_argument("--days", type=int, default=10)
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--hours", action="store_true")
+    ap.add_argument("--snaps", action="store_true",
+                    help="download radar/satellite/forecast-graphic snaps "
+                         "and print their paths")
     args = ap.parse_args()
+
+    if args.snaps:
+        man = fetch_snaps()
+        for kind, info in man.items():
+            if "error" in info:
+                print(f"{kind}: FAILED — {info['error']}")
+            else:
+                print(f"{kind}: {info['path']} ({info['bytes']} B) — "
+                      f"{info['label']}\n  source: {info['url']}")
+        return 0
 
     cfg = load_config()
     try:

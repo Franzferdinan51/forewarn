@@ -31,7 +31,7 @@ import forewarn as fw  # noqa: E402
 
 CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "forewarn-mcp")
 CACHE_TTL = 20 * 60  # seconds
-SERVER = {"name": "forewarn", "version": "1.8.0"}
+SERVER = {"name": "forewarn", "version": "1.9.0"}
 
 TOOLS = [
     {
@@ -95,6 +95,27 @@ TOOLS = [
             "lead time that buys home. Use when storms are approaching or "
             "to judge whether upstream activity is tracking this way."),
         "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "forewarn_snaps",
+        "description": (
+            "Download the visual snaps — NEXRAD radar (KILN + regional + "
+            "national composites), GOES-19 GeoColor satellite, SPC Day 1 "
+            "outlook map, WPC rain-forecast and national forecast maps — "
+            "and return each image's local file path (on the MCP host) "
+            "plus its source URL, so a vision-capable agent can open and "
+            "read the actual imagery. Snaps refresh at most every 10 "
+            "minutes. Optionally pass kinds to fetch a subset."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "kinds": {"type": "array", "items": {"type": "string"},
+                          "description": "Subset of: kiln_radar, "
+                                         "regional_radar, conus_radar, "
+                                         "goes_geocolor, spc_day1_outlook, "
+                                         "wpc_qpf, wpc_forecast_map"},
+            },
+        },
     },
     {
         "name": "forewarn_now",
@@ -258,12 +279,28 @@ def tool_pathing(args):
     return "\n".join(out) if out else "no pathing data available"
 
 
+def tool_snaps(args):
+    kinds = args.get("kinds") or None
+    man = fw.fetch_snaps(kinds)
+    lines = []
+    for kind, info in man.items():
+        if "error" in info:
+            lines.append(f"{kind}: FAILED — {info['error']}")
+        else:
+            lines.append(f"{kind} — {info['label']}\n"
+                         f"  file: {info['path']} ({info['bytes']} B, "
+                         f"fetched {info['fetched_at']})\n"
+                         f"  source: {info['url']}")
+    return "\n".join(lines) if lines else "no snaps available"
+
+
 HANDLERS = {
     "forewarn_outlook": tool_outlook,
     "forewarn_day": tool_day,
     "forewarn_risk_days": tool_risk_days,
     "forewarn_now": tool_now,
     "forewarn_pathing": tool_pathing,
+    "forewarn_snaps": tool_snaps,
 }
 
 

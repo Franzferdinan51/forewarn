@@ -130,11 +130,27 @@ SPC's storm reports for today — if tornado warnings are firing upstream,
 today's risk entry says so by name. Exposed as the `forewarn_pathing`
 MCP tool and as a section in the outlook.
 
+## Visual snaps — radar & forecast graphics
+
+`forewarn.py --snaps` (or the `forewarn_snaps` MCP tool) downloads the
+pictures, not just the numbers — saved locally with a manifest so any
+vision-capable agent can open and read them:
+
+- **NEXRAD radar**: KILN (Wilmington OH, home's radar), Central Great
+  Lakes composite, national CONUS composite (NWS ridge)
+- **GOES-19 GeoColor** satellite, eastern US sector (NOAA NESDIS)
+- **SPC Day 1 outlook map**, **WPC rain-forecast (QPF) map**, **WPC
+  national forecast map** (fronts/pressure)
+
+Snaps refresh at most every 10 minutes and are validated as real images
+before saving. Each manifest entry carries the file path and the source
+URL.
+
 ## MCP server — let your agents use it
 
 Forewarn ships with an MCP server so other AI agents can call it as
 tools: `forewarn_outlook`, `forewarn_day`, `forewarn_risk_days`,
-`forewarn_now`, `forewarn_pathing`.
+`forewarn_now`, `forewarn_pathing`, `forewarn_snaps`.
 
 **stdio** (local agents):
 
